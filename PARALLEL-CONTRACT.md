@@ -131,6 +131,7 @@ export interface SecretBackend {
 - `message` is sanitized and never includes a secret, command output containing a secret, or an absolute home path.
 - `missing` means the item does not exist. Access denial and locked storage are `unreadable`.
 - A write rejects empty, multiline, or whitespace-bearing secrets before invoking the backend.
+- The macOS generic-password service is exactly `pi-opencode-go-rotation`; the Keychain account is the full `AccountId`.
 - macOS writes send the secret through child stdin. Child argv contains service and account ID only.
 - Linux paths are derived only from validated `AccountId` values.
 - Linux writes enforce a mode-`0700` directory and mode-`0600` files.
