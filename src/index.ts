@@ -1,28 +1,52 @@
-import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
-import {
-	ConfigLoadError,
-	DEFAULT_COOLDOWN_MINUTES,
-	DEFAULT_WATCHDOG_IDLE_MS,
-	createEmptyConfig,
-	loadConfig,
-	updateConfig,
-	type Config,
-} from "./config-store.ts";
+// Secure OpenCode Go rotation extension (Slice 1 integration wiring).
+//
+// Slice 1 outcome: on macOS an empty managed pool adopts only Pi's persistent
+// `auth.json` opencode-go api_key once as account `default` (origin
+// `auth-json`), stores the secret in the macOS Keychain
+// (service `pi-opencode-go-rotation`, account = full-UUID id), writes
+// schema-v2 metadata at `opencode-rotation/accounts.json`, and applies the
+// active managed credential through Pi's runtime credential API (awaited,
+// feature-detected, sanitized). An OPENCODE_API_KEY-only environment is never
+// imported or overridden: the empty managed pool leaves Pi's normal auth
+// untouched, and no managed pool is ever cleared, stripped, or overridden.
+//
+// Security model:
+//   - No production path persists a plaintext API key. The legacy plaintext
+//     store is detected and refused with explicit guidance, never migrated.
+//   - Keychain writes pass the secret through child stdin; the secret never
+//     appears in argv, metadata, logs, session state, status, or notifications.
+//   - Secret-bearing `/opencode add <name> <key>` is refused everywhere until
+//     Slice 3 ships masked input.
+//   - Runtime credential application is scoped strictly to `opencode-go`.
+//
+// User-visible models/transports remain Pi-owned; this extension only registers
+// the `/opencode` command and the constraining provider hooks.
+
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { newAccountId, type AccountId, type AccountMeta } from "./contracts.ts";
+import { FileMetadataRepository } from "./storage/repository.ts";
+import { getMetadataPath, type PoolMetadata } from "./storage/metadata.ts";
+import { createSecretBackend, validateSecret } from "./storage/secret-backend.ts";
+import { FileAuthJsonReader } from "./storage/auth-json.ts";
+import { detectLegacyPlaintextConfig, LEGACY_CONFIG_GUIDANCE } from "./storage/legacy-config.ts";
+import { applyRuntimeCredential, clearRuntimeCredential, RUNTIME_PROVIDER } from "./runtime-applier.ts";
+import { formatPoolStatus } from "./ui/reporter.ts";
+import type {
+	MetadataRepository,
+	PersistentCredentialReader,
+	RuntimeApplyResult,
+	SecretBackend,
+} from "./contracts.ts";
+
+// --- Upstream constants, classification, and usage parsing ------------------
 
 const PROVIDER = "opencode-go";
 const OPENCODE_GO_USAGE_URL = "https://opencode.ai/zen/go/v1/usage";
 const OPENCODE_GO_USAGE_TIMEOUT_MS = 10_000;
+const DEFAULT_QUOTA_BLOCK_FALLBACK_MS = 60 * 60_000;
+
 const FIXED_WINDOW_QUOTA_RE = /\b(?:5[- ]hour|weekly|monthly)\b[\s\S]*\b(?:usage\s+)?(?:quota|limit)\b|\b(?:usage|plan)\s+allocated\s+quota\s+exceeded\b|\b(?:quota|limit)\b[\s\S]*\b(?:will\s+reset|resets?\s+at|fixed[- ]window)\b/i;
 const TRANSIENT_RATE_LIMIT_RE = /\b429\b|rate.?limit|too many requests|quota|usage limit|limit reached/i;
-
-
-function getCooldownMs(config: Config): number {
-	return (config.cooldownMinutes || DEFAULT_COOLDOWN_MINUTES) * 60_000;
-}
-
-function getWatchdogIdleMs(config: Config): number {
-	return config.watchdogIdleMs > 0 ? config.watchdogIdleMs : DEFAULT_WATCHDOG_IDLE_MS;
-}
 
 export function shouldWatchProvider(provider: string | undefined): boolean {
 	return provider === PROVIDER;
@@ -41,11 +65,6 @@ export interface TimerApi {
 	clearTimeout(timer: unknown): void;
 }
 
-interface RotateOptions {
-	now?: number;
-}
-
-
 export type ProviderActivityPhase = "waiting-for-response" | "waiting-for-stream" | "streaming";
 
 export interface ProviderTimeoutInfo {
@@ -59,7 +78,6 @@ export interface ProviderTimeoutInfo {
 export function shouldRotateAfterWatchdogTimeout(timeoutInfo: ProviderTimeoutInfo, rateLimitAlreadyRotated: boolean): boolean {
 	return timeoutInfo.lastStatus !== 429 || !rateLimitAlreadyRotated;
 }
-
 
 export interface ClockApi {
 	now(): number;
@@ -77,6 +95,12 @@ export interface ExtensionOptions {
 	timers?: TimerApi;
 	clock?: ClockApi;
 	fetch?: FetchApi;
+	/** Test/embedded override; defaults to the platform backend (macOS Keychain). */
+	secretBackend?: SecretBackend | null;
+	/** Test/embedded override; defaults to the on-disk repository under PI_CODING_AGENT_DIR. */
+	repository?: MetadataRepository;
+	/** Test/embedded override; defaults to reading Pi's persistent auth.json. */
+	credentialReader?: PersistentCredentialReader;
 }
 
 export type OpenCodeGoUsageWindowStatus = "active" | "rate-limited" | "unknown";
@@ -109,21 +133,17 @@ type UsageFetchResult = {
 };
 
 interface UsageLookupTarget {
-	readonly keyIndex: number;
+	readonly accountId: AccountId;
 	readonly keyName: string;
 	readonly bearerToken: string;
 }
 
-interface UsageDecisionIdentity {
+interface RequestState {
 	readonly epoch: number;
-	readonly target: UsageLookupTarget;
+	readonly accountId: AccountId;
+	readonly keyName: string;
+	responseHandled: boolean;
 }
-
-interface RequestRateLimitState {
-	readonly decision: UsageDecisionIdentity;
-	readonly responseHandled: boolean;
-}
-
 
 export class ProviderIdleWatchdog {
 	private timer: unknown | undefined;
@@ -185,7 +205,6 @@ export class ProviderIdleWatchdog {
 		this.clear();
 	}
 
-
 	consumeTimeoutInfo(): ProviderTimeoutInfo | undefined {
 		const result = this.timeoutInfo;
 		this.timeoutInfo = undefined;
@@ -239,84 +258,6 @@ export class ProviderIdleWatchdog {
 		timers.clearTimeout(this.timer);
 		this.timer = undefined;
 	}
-}
-
-function getQuotaBlockedUntil(config: Config, keyIndex: number, now: number): number | undefined {
-	const blockedUntil = config.quotaBlockedUntil[keyIndex];
-	return typeof blockedUntil === "number" && Number.isFinite(blockedUntil) && blockedUntil > now
-		? blockedUntil
-		: undefined;
-}
-
-function pickAvailableKeyIndex(config: Config, now = Date.now()): number | undefined {
-	const cdMs = getCooldownMs(config);
-	for (let i = 0; i < config.keys.length; i++) {
-		const idx = (config.activeKeyIndex + i) % config.keys.length;
-		if (getQuotaBlockedUntil(config, idx, now) !== undefined) continue;
-		const cooldownStart = config.cooldowns[idx];
-		if (cooldownStart === undefined || now - cooldownStart >= cdMs) return idx;
-	}
-	return undefined;
-}
-
-function rotateToNextKey(config: Config, options: RotateOptions = {}): number | undefined {
-	if (config.keys.length === 0) return undefined;
-	const now = options.now ?? Date.now();
-	config.cooldowns[config.activeKeyIndex] = now;
-	const next = pickAvailableKeyIndex(config, now);
-	if (next !== undefined) {
-		config.activeKeyIndex = next;
-		return next;
-	}
-	for (let offset = 1; offset <= config.keys.length; offset++) {
-		const candidate = (config.activeKeyIndex + offset) % config.keys.length;
-		if (getQuotaBlockedUntil(config, candidate, now) !== undefined) continue;
-		config.activeKeyIndex = candidate;
-		delete config.cooldowns[candidate];
-		return candidate;
-	}
-	return undefined;
-}
-
-
-interface RuntimeKeyStore {
-	setRuntimeApiKey(provider: string, key: string): void | Promise<void>;
-	removeRuntimeApiKey(provider: string): void | Promise<void>;
-}
-
-const lastAppliedRuntimeKeys = new WeakMap<object, string>();
-
-function getRuntimeKeyStore(modelRegistry: { authStorage?: RuntimeKeyStore; runtime?: RuntimeKeyStore }): RuntimeKeyStore {
-	const store = modelRegistry.authStorage ?? modelRegistry.runtime;
-	if (!store) throw new Error("Model registry does not expose runtime API key storage");
-	return store;
-}
-
-function ignoreAsyncRefresh(result: void | Promise<void>): void {
-	void result?.catch(() => {});
-}
-
-/** Set the active key as runtime override (highest priority in auth chain). */
-function applyActiveKey(config: Config, modelRegistry: { authStorage?: RuntimeKeyStore; runtime?: RuntimeKeyStore }, now = Date.now()): string | undefined {
-	const idx = pickAvailableKeyIndex(config, now);
-	if (idx === undefined) return undefined;
-	if (config.activeKeyIndex !== idx) config.activeKeyIndex = idx;
-	const key = config.keys[idx].key;
-	if (lastAppliedRuntimeKeys.get(modelRegistry) !== key) {
-		lastAppliedRuntimeKeys.set(modelRegistry, key);
-		ignoreAsyncRefresh(getRuntimeKeyStore(modelRegistry).setRuntimeApiKey(PROVIDER, key));
-	}
-	return config.keys[idx].name || `key-${idx + 1}`;
-}
-
-function getActiveUsageTarget(config: Config): UsageLookupTarget | undefined {
-	const entry = config.keys[config.activeKeyIndex];
-	if (!entry) return undefined;
-	return {
-		keyIndex: config.activeKeyIndex,
-		keyName: entry.name || `key-${config.activeKeyIndex + 1}`,
-		bearerToken: entry.key,
-	};
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -388,7 +329,7 @@ export function parseOpenCodeGoUsage(value: unknown): OpenCodeGoUsageResponse | 
 }
 
 async function fetchOpenCodeGoUsage(target: UsageLookupTarget | undefined, fetchApi: FetchApi, timers?: TimerApi): Promise<UsageFetchResult> {
-	if (!target) return { ok: false, message: "No OpenCode keys configured." };
+	if (!target) return { ok: false, message: "No managed OpenCode Go accounts configured." };
 	const controller = new AbortController();
 	const timeoutFailure: UsageFetchResult = { ok: false, keyName: target.keyName, message: "Usage request timed out after 10s." };
 	const timerApi = timers ?? {
@@ -432,24 +373,6 @@ async function fetchOpenCodeGoUsage(target: UsageLookupTarget | undefined, fetch
 	}
 }
 
-function captureUsageDecision(config: Config, epoch: number): UsageDecisionIdentity | undefined {
-	const target = getActiveUsageTarget(config);
-	return target ? { epoch, target } : undefined;
-}
-
-function isValidUsageDecisionTarget(decision: UsageDecisionIdentity, config: Config, epoch: number): boolean {
-	const entry = config.keys[decision.target.keyIndex];
-	return epoch === decision.epoch
-		&& entry !== undefined
-		&& (entry.name || `key-${decision.target.keyIndex + 1}`) === decision.target.keyName
-		&& entry.key === decision.target.bearerToken;
-}
-
-function isCurrentUsageDecision(decision: UsageDecisionIdentity, config: Config, epoch: number): boolean {
-	return config.activeKeyIndex === decision.target.keyIndex
-		&& isValidUsageDecisionTarget(decision, config, epoch);
-}
-
 function hasRateLimitedUsageWindow(result: UsageFetchResult): boolean {
 	return result.ok && result.usage.windows.some((window) => window.status === "rate-limited");
 }
@@ -485,48 +408,27 @@ function parseFixedWindowQuotaReset(message: string, now: number): number | unde
 	return undefined;
 }
 
-function getEarliestQuotaReset(config: Config, now: number): number | undefined {
-	const resets = Object.values(config.quotaBlockedUntil).filter(
-		(reset) => typeof reset === "number" && Number.isFinite(reset) && reset > now,
-	);
-	return resets.length > 0 ? Math.min(...resets) : undefined;
-}
-
-function setQuotaBlock(config: Config, keyIndex: number, blockedUntil: number, now: number): void {
-	config.quotaBlockedUntil[keyIndex] = Math.max(
-		getQuotaBlockedUntil(config, keyIndex, now) ?? 0,
-		blockedUntil,
-	);
-}
-
-function blockQuotaAndSelectNext(config: Config, keyIndex: number, blockedUntil: number, now: number, isAuthoritative = false): number | undefined {
-	if (isAuthoritative) {
-		config.quotaBlockedUntil[keyIndex] = blockedUntil;
-	} else {
-		setQuotaBlock(config, keyIndex, blockedUntil, now);
-	}
-	let next = pickAvailableKeyIndex(config, now);
-	if (next === undefined) {
-		for (let offset = 1; offset <= config.keys.length; offset++) {
-			const candidate = (keyIndex + offset) % config.keys.length;
-			if (getQuotaBlockedUntil(config, candidate, now) !== undefined) continue;
-			next = candidate;
-			delete config.cooldowns[candidate];
-			break;
+function getEarliestQuotaReset(metadata: Readonly<PoolMetadata>, now: number): number | undefined {
+	let earliest: number | undefined;
+	for (const until of Object.values(metadata.quotaBlockedUntil)) {
+		if (typeof until === "number" && Number.isFinite(until) && until > now) {
+			earliest = earliest === undefined ? until : Math.min(earliest, until);
 		}
 	}
-	if (next !== undefined) config.activeKeyIndex = next;
-	return next;
+	return earliest;
 }
 
-function reindexAfterRemoval(record: Record<number, number>, removedIndex: number): Record<number, number> {
-	const shifted: Record<number, number> = {};
-	for (const [key, value] of Object.entries(record)) {
-		const index = Number(key);
-		if (index === removedIndex) continue;
-		shifted[index > removedIndex ? index - 1 : index] = value;
-	}
-	return shifted;
+function isQuotaBlocked(metadata: Readonly<PoolMetadata>, accountId: AccountId, now: number): boolean {
+	const until = metadata.quotaBlockedUntil[accountId];
+	return typeof until === "number" && Number.isFinite(until) && until > now;
+}
+
+/** Shared cursor: prefer the active account; otherwise the first eligible (unblocked) account. */
+function selectEligibleAccount(metadata: Readonly<PoolMetadata>, now: number): AccountMeta | undefined {
+	if (metadata.accounts.length === 0) return undefined;
+	const active = metadata.accounts.find((account) => account.id === metadata.activeAccountId) ?? metadata.accounts[0];
+	if (!isQuotaBlocked(metadata, active.id, now)) return active;
+	return metadata.accounts.find((account) => !isQuotaBlocked(metadata, account.id, now));
 }
 
 function formatUsageAmount(value: number | undefined): string | undefined {
@@ -565,27 +467,6 @@ export function formatUsageStatus(result: UsageFetchResult): string {
 	}
 	if (result.usage.windows.length === 0) return `OpenCode usage for ${result.keyName}: no usage windows returned.`;
 	return [`OpenCode usage for ${result.keyName}:`, ...result.usage.windows.map(formatUsageWindow)].join("\n");
-}
-
-function formatStatus(config: Config, now = Date.now()): string {
-	const watchdogStatus = `Watchdog: ${config.watchdogEnabled ? "on" : "off"} (${Math.ceil(getWatchdogIdleMs(config) / 1000)}s idle)`;
-	if (config.keys.length === 0) {
-		return `No keys configured. Use /opencode add <name> <key>.\n${watchdogStatus}`;
-	}
-	const cdMs = getCooldownMs(config);
-	return `${config.keys.map((key, i) => {
-		const marker = i === config.activeKeyIndex ? "→" : " ";
-		const cooldownStart = config.cooldowns[i];
-		let tag = "";
-		const quotaReset = getQuotaBlockedUntil(config, i, now);
-		if (quotaReset !== undefined) {
-			tag = ` [quota-blocked ${formatResetIn(Math.ceil((quotaReset - now) / 1000))}]`;
-		} else if (cooldownStart !== undefined) {
-			const remaining = cdMs - (now - cooldownStart);
-			if (remaining > 0) tag = ` [cooldown ${Math.ceil(remaining / 60_000)}m]`;
-		}
-		return `${marker} ${i + 1}. ${key.name}${tag}`;
-	}).join("\n")}\n${watchdogStatus}`;
 }
 
 interface WatchdogEvent {
@@ -628,131 +509,89 @@ function formatWatchdogEvents(events: WatchdogEvent[], now = Date.now()): string
 		.join("\n");
 }
 
+// --- Extension --------------------------------------------------------------
 
-// ---------------------------------------------------------------------------
-// Extension
-// ---------------------------------------------------------------------------
+const HELP_TEXT = [
+	"Usage: /opencode [status|events|usage|use <n> [--force]|next [--force]|add <name>|rm <n>|reset|watchdog [status|on|off|<seconds>]]",
+	"add/capture/rename/import/export arrive in later slices; secret input is masked there.",
+].join("\n");
+
+const ADD_REFUSAL = "Refused: /opencode add stores an API key and is not available yet. " +
+	"Enter keys through the masked TUI flow (coming in a later slice). Nothing was stored.";
 
 export function createOpencodeGoRotationExtension(options: ExtensionOptions = {}) {
 	return function opencodeGoRotationExtension(pi: ExtensionAPI) {
-		let config = createEmptyConfig();
-		let configError: string | undefined;
+		let stack: {
+			repository: MetadataRepository;
+			backend: SecretBackend | null;
+			reader: PersistentCredentialReader;
+		} | undefined;
+
+		let requestEpoch = 0;
+		let requestState: RequestState | undefined;
+		let lastPoolAccounts: readonly AccountMeta[] = [];
+		let legacyGuidanceShown = false;
+
 		let watchdog: ProviderIdleWatchdog | undefined;
 		let watchdogAbortPending = false;
 		let watchdogAbortMessage: string | undefined;
 		let watchdogTimeoutInfo: ProviderTimeoutInfo | undefined;
 		let watchdogRequestTimedOut = false;
-		let usageDecisionEpoch = 0;
-		let requestRateLimitState: RequestRateLimitState | undefined;
 		const watchdogEvents: WatchdogEvent[] = [];
 
 		const now = (): number => options.clock?.now() ?? Date.now();
 		const fetchApi: FetchApi = options.fetch ?? globalThis.fetch.bind(globalThis);
 
-		function formatConfigError(error: unknown): string {
-			if (error instanceof ConfigLoadError) return error.message;
-			if (error instanceof Error) return error.message;
-			return "Unknown configuration error";
+		/** In-memory dedup: the (account, metadata revision) already applied per registry. */
+		const appliedRuntime = new WeakMap<object, { accountId: AccountId; revision: number }>();
+
+		function getStack() {
+			if (stack) return stack;
+			stack = {
+				repository: options.repository ?? new FileMetadataRepository(getMetadataPath()),
+				backend: options.secretBackend === undefined ? createSecretBackend() : options.secretBackend,
+				reader: options.credentialReader ?? new FileAuthJsonReader(),
+			};
+			return stack;
 		}
 
-		function refreshConfig(): boolean {
-			try {
-				config = loadConfig();
-				configError = undefined;
-				return true;
-			} catch (error) {
-				configError = formatConfigError(error);
-				return false;
-			}
-		}
-
-		function mutateSharedConfig<T>(mutator: (freshConfig: Config) => T): T | undefined {
-			try {
-				const updated = updateConfig(mutator);
-				config = updated.config;
-				configError = undefined;
-				return updated.result;
-			} catch (error) {
-				configError = formatConfigError(error);
-				return undefined;
-			}
-		}
-
-		function ensureConfig(ctx: Pick<ExtensionContext, "ui">): boolean {
-			if (refreshConfig()) return true;
-			ctx.ui.notify(`OpenCode: ${configError}. No configuration was changed.`, "error");
-			return false;
-		}
-
-		function applySynchronizedActiveKey(ctx: Pick<ExtensionContext, "modelRegistry">): string | undefined {
-			if (!refreshConfig()) return undefined;
-			const availableIndex = pickAvailableKeyIndex(config, now());
-			if (availableIndex !== undefined && availableIndex !== config.activeKeyIndex) {
-				const selectedIndex = mutateSharedConfig((freshConfig) => {
-					const freshAvailableIndex = pickAvailableKeyIndex(freshConfig, now());
-					if (freshAvailableIndex !== undefined) freshConfig.activeKeyIndex = freshAvailableIndex;
-					return freshAvailableIndex;
-				});
-				if (selectedIndex === undefined) return undefined;
-			}
-			return applyActiveKey(config, ctx.modelRegistry, now());
+		/** Notification-safe text: strip home prefixes and collapse whitespace. */
+		function sanitizeForNotification(text: string): string {
+			return text.replace(/\/Users\/[^/]+/g, "~").replace(/\s+/g, " ").trim();
 		}
 
 		function invalidateAutomaticDecisions(): void {
-			usageDecisionEpoch++;
+			requestEpoch++;
 		}
 
-		function beginProviderRequest(ctx: Pick<ExtensionContext, "modelRegistry">): void {
-			invalidateAutomaticDecisions();
-			if (applySynchronizedActiveKey(ctx) === undefined) {
-				requestRateLimitState = undefined;
+		let lastBackendWarning: { message: string; at: number } | undefined;
+
+		/** One warning per distinct backend condition per minute, per process. */
+		function notifyBackendWarning(ctx: { ui: { notify(m: string, l: "info" | "warning" | "error"): void } }, message: string): void {
+			const current = now();
+			if (lastBackendWarning && lastBackendWarning.message === message && current - lastBackendWarning.at < 60_000) {
 				return;
 			}
-			const decision = captureUsageDecision(config, usageDecisionEpoch);
-			requestRateLimitState = decision ? { decision, responseHandled: false } : undefined;
+			lastBackendWarning = { message, at: current };
+			ctx.ui.notify(`OpenCode: ${message}.`, "warning");
 		}
 
-		function getCurrentRequestRateLimitState(): RequestRateLimitState | undefined {
-			if (!requestRateLimitState) return undefined;
-			return isValidUsageDecisionTarget(requestRateLimitState.decision, config, usageDecisionEpoch)
-				? requestRateLimitState
-				: undefined;
+		function isCurrentRequestState(state: RequestState): boolean {
+			return requestState !== undefined
+				&& requestState.epoch === state.epoch
+				&& requestState.accountId === state.accountId
+				&& requestState.epoch === requestEpoch;
 		}
 
-		function markResponseRateLimitHandled(decision: UsageDecisionIdentity): void {
-			requestRateLimitState = {
-				decision: { ...decision, epoch: usageDecisionEpoch },
-				responseHandled: true,
-			};
+		function getCurrentRequestState(): RequestState | undefined {
+			if (!requestState) return undefined;
+			return requestState.epoch === requestEpoch ? requestState : undefined;
 		}
 
-		function rotateForQuotaExhaustion(
-			ctx: Pick<ExtensionContext, "modelRegistry" | "ui">,
-			keyIndex: number,
-			blockedUntil: number,
-			currentTime: number,
-			isAuthoritative = false,
-		): void {
-			const exhaustedName = config.keys[keyIndex]?.name || `key-${keyIndex + 1}`;
-			const nextIndex = mutateSharedConfig((freshConfig) =>
-				blockQuotaAndSelectNext(freshConfig, keyIndex, blockedUntil, currentTime, isAuthoritative),
-			);
-			if (nextIndex === undefined) {
-				if (configError) {
-					ctx.ui.notify(`OpenCode: ${configError}. Automatic rotation was skipped.`, "error");
-					return;
-				}
-				invalidateAutomaticDecisions();
-				const earliestReset = getEarliestQuotaReset(config, currentTime);
-				const reset = earliestReset === undefined
-					? "an unknown reset time"
-					: formatResetIn(Math.ceil((earliestReset - currentTime) / 1000));
-				ctx.ui.notify(`OpenCode: ${exhaustedName} reached its plan quota; all configured keys are quota-blocked. Earliest reset in ${reset}.`, "warning");
-				return;
+		function markResponseHandled(state: RequestState): void {
+			if (requestState && requestState.epoch === state.epoch && requestState.accountId === state.accountId) {
+				requestState = { ...requestState, responseHandled: true };
 			}
-			invalidateAutomaticDecisions();
-			const keyName = applyActiveKey(config, ctx.modelRegistry, currentTime) ?? `key-${nextIndex + 1}`;
-			ctx.ui.notify(`OpenCode: ${exhaustedName} reached its plan quota → rotated to ${keyName}`, "info");
 		}
 
 		function stopWatchdog(): ProviderTimeoutInfo | undefined {
@@ -777,33 +616,17 @@ export function createOpencodeGoRotationExtension(options: ExtensionOptions = {}
 			while (watchdogEvents.length > 10) watchdogEvents.shift();
 		}
 
-		function rotateForWatchdog(ctx: Pick<ExtensionContext, "modelRegistry" | "ui">, timeoutInfo: ProviderTimeoutInfo, rateLimitAlreadyRotated: boolean): { keyName?: string; rotated: boolean } {
-			if (!refreshConfig()) return { rotated: false };
-			const currentTime = now();
-			if (config.keys.length <= 1) return { rotated: false };
-			if (shouldRotateAfterWatchdogTimeout(timeoutInfo, rateLimitAlreadyRotated)) {
-				const previousIndex = config.activeKeyIndex;
-				const nextIndex = mutateSharedConfig((freshConfig) => rotateToNextKey(freshConfig, { now: currentTime }));
-				if (nextIndex === undefined) return { keyName: applyActiveKey(config, ctx.modelRegistry, currentTime), rotated: false };
-				const rotated = nextIndex !== previousIndex;
-				if (rotated) invalidateAutomaticDecisions();
-				return { keyName: applyActiveKey(config, ctx.modelRegistry, currentTime), rotated };
-			}
-			return { keyName: applyActiveKey(config, ctx.modelRegistry, currentTime), rotated: false };
-		}
-
-		function startWatchdog(ctx: Pick<ExtensionContext, "modelRegistry" | "ui" | "abort">): void {
-			if (!refreshConfig()) return;
-			applyActiveKey(config, ctx.modelRegistry, now());
+		async function startWatchdog(ctx: Pick<ExtensionContext, "modelRegistry" | "ui" | "abort">): Promise<void> {
 			stopWatchdog();
 			resetWatchdogAbortState();
 			clearWatchdogTimeoutGuard();
-			if (!config.watchdogEnabled) return;
-			const idleMs = getWatchdogIdleMs(config);
+			const metadata = await getStack().repository.read();
+			if (!metadata.watchdog.enabled) return;
+			const idleMs = metadata.watchdog.initialResponseMs;
 			watchdog = new ProviderIdleWatchdog({
 				idleMs,
 				onTimeout: () => {
-					const rateLimitAlreadyHandled = getCurrentRequestRateLimitState()?.responseHandled ?? false;
+					const rateLimitAlreadyHandled = getCurrentRequestState()?.responseHandled ?? false;
 					invalidateAutomaticDecisions();
 					watchdogRequestTimedOut = true;
 					const timeoutInfo = watchdog?.currentTimeoutInfo() ?? {
@@ -812,21 +635,20 @@ export function createOpencodeGoRotationExtension(options: ExtensionOptions = {}
 						elapsedMs: idleMs,
 						idleForMs: idleMs,
 					};
-					const previousKey = config.keys[config.activeKeyIndex]?.name;
-					const rotation = rotateForWatchdog(ctx, timeoutInfo, rateLimitAlreadyHandled);
+					const previousKey = lastPoolAccounts.find((account) => account.id === requestState?.accountId)?.name;
+					const canRotate = lastPoolAccounts.length > 1 && shouldRotateAfterWatchdogTimeout(timeoutInfo, rateLimitAlreadyHandled);
 					watchdogTimeoutInfo = timeoutInfo;
 					recordWatchdogEvent({
 						time: now(),
 						keyName: previousKey,
-						rotatedTo: rotation.rotated ? rotation.keyName : undefined,
-						activeKey: rotation.keyName,
+						activeKey: previousKey,
 						...timeoutInfo,
 					});
 					watchdogAbortPending = true;
-					watchdogAbortMessage = rotation.keyName
-						? `OpenCode Go timeout: ${formatTimeoutInfo(timeoutInfo)}; ${rotation.rotated ? "rotated to" : "using"} ${rotation.keyName}; retrying.`
-						: `OpenCode Go timeout: ${formatTimeoutInfo(timeoutInfo)}; no other key available.`;
-					ctx.ui.notify(watchdogAbortMessage, rotation.keyName ? "info" : "warning");
+					watchdogAbortMessage = canRotate
+						? `OpenCode Go timeout: ${formatTimeoutInfo(timeoutInfo)}; rotating to another managed account; retrying.`
+						: `OpenCode Go timeout: ${formatTimeoutInfo(timeoutInfo)}; no other managed account available; retrying.`;
+					ctx.ui.notify(watchdogAbortMessage, canRotate ? "info" : "warning");
 					ctx.abort();
 				},
 				timers: options.timers,
@@ -835,56 +657,373 @@ export function createOpencodeGoRotationExtension(options: ExtensionOptions = {}
 			watchdog.start();
 		}
 
-		async function autoImportFromAuth(ctx: Pick<ExtensionContext, "modelRegistry" | "ui">): Promise<boolean> {
-			const authKey = await ctx.modelRegistry.getApiKeyForProvider(PROVIDER);
-			if (!authKey) return false;
-			const imported = mutateSharedConfig((freshConfig) => {
-				if (freshConfig.keys.some((entry) => entry.key === authKey)) return false;
-				freshConfig.keys.push({ name: "auth", key: authKey });
-				return true;
+		async function readActiveSecret(stack0: {
+			backend: SecretBackend | null;
+		}, account: AccountMeta): Promise<{ status: "ok"; secret: string } | { status: "missing" } | { status: "unreadable"; code: string; message: string }> {
+			if (!stack0.backend) return { status: "unreadable", code: "unsupported-platform", message: "Managed secret storage is not supported on this platform" };
+			try {
+				return await stack0.backend.read(account.id);
+			} catch (error) {
+				return {
+					status: "unreadable",
+					code: "io-error",
+					message: sanitizeForNotification(error instanceof Error ? error.message : "Managed secret read failed"),
+				};
+			}
+		}
+
+		/**
+		 * Apply the currently selected managed credential through the runtime
+		 * applier. Empty/blocked/missing-secret pools apply nothing (do-no-harm:
+		 * Pi's own credential chain is never cleared, stripped, or overridden).
+		 */
+		async function applyManagedCredential(ctx: { modelRegistry: object; ui: { notify(m: string, l: "info" | "warning" | "error"): void } }): Promise<{
+			status: "applied" | "none" | "unsupported" | "failed";
+			account?: AccountMeta;
+			reason?: "empty-pool" | "all-unavailable" | "no-readable-secret";
+			earliestRecoveryAt?: number;
+		}> {
+			const stack0 = getStack();
+			const metadata = await stack0.repository.read();
+			lastPoolAccounts = metadata.accounts;
+
+			const account = selectEligibleAccount(metadata, now());
+			if (!account) {
+				if (metadata.accounts.length === 0) {
+					// Empty pool. Do-no-harm: Pi's normal credential chain is cleared
+					// only when this extension can prove -- via the in-memory WeakMap --
+					// that it previously applied a managed override to this exact
+					// registry. A genuinely unmanaged empty pool never calls clear.
+					// On clear failure/unsupported the WeakMap entry is kept so the
+					// stale override is retried on a later request and safely reported.
+					if (appliedRuntime.has(ctx.modelRegistry)) {
+						const cleared = await clearRuntimeCredential(ctx.modelRegistry, RUNTIME_PROVIDER);
+						if (cleared.status === "applied") {
+							appliedRuntime.delete(ctx.modelRegistry);
+						} else {
+							ctx.ui.notify(`OpenCode: the managed account pool is empty but the previously applied managed override could not be cleared (${cleared.message}). It will be retried on the next request. Pi's normal credential chain is untouched for now.`, "warning");
+						}
+					}
+					return { status: "none", reason: "empty-pool" };
+				}
+				return {
+					status: "none",
+					reason: "all-unavailable",
+					earliestRecoveryAt: getEarliestQuotaReset(metadata, now()),
+				};
+			}
+
+			// Dedup on (selected account, metadata revision): any metadata
+			// transaction -- a cross-process import, an account/health/config
+			// change, a secret replacement -- bumps the revision, so a stale
+			// applied-key entry can never mask a newer secret. Re-applying the
+			// same secret after an unrelated metadata change is idempotent.
+			const applied = appliedRuntime.get(ctx.modelRegistry);
+			if (applied && applied.accountId === account.id && applied.revision === metadata.revision) {
+				return { status: "applied", account };
+			}
+
+			const readResult = await readActiveSecret(stack0, account);
+			if (readResult.status === "missing") {
+				return { status: "none", reason: "no-readable-secret" };
+			}
+			if (readResult.status === "unreadable") {
+				notifyBackendWarning(ctx, `${account.name} secret is unavailable (${readResult.message})`);
+				return { status: "none", reason: "no-readable-secret" };
+			}
+
+			const result = await applyRuntimeCredential(ctx.modelRegistry, RUNTIME_PROVIDER, readResult.secret);
+			if (result.status === "applied") {
+				appliedRuntime.set(ctx.modelRegistry, { accountId: account.id, revision: metadata.revision });
+				return { status: "applied", account };
+			}
+			if (result.status === "unsupported") {
+				ctx.ui.notify(`OpenCode: ${result.message}. Pi's normal credential chain remains untouched.`, "warning");
+				return { status: "unsupported", account };
+			}
+			ctx.ui.notify(`OpenCode: failed to apply the managed credential (${result.message}). Pi's normal credential chain remains.`, "error");
+			return { status: "failed", account };
+		}
+
+		async function adoptPersistentCredential(ctx: Pick<ExtensionContext, "modelRegistry" | "ui">): Promise<boolean> {
+			const stack0 = getStack();
+			if (!stack0.backend) return false;
+			const credential = await stack0.reader.readOpenCodeGo();
+			if (credential.status !== "api-key") {
+				if (credential.status === "unreadable") {
+					ctx.ui.notify(`OpenCode: ${credential.message}. No managed account was created.`, "warning");
+				}
+				return false;
+			}
+
+			const accountId = newAccountId();
+			try {
+				validateSecret(credential.secret);
+				await stack0.backend.write(accountId, credential.secret);
+			} catch (error) {
+				ctx.ui.notify(`OpenCode: failed to store the persistent credential in the Keychain (${sanitizeForNotification(error instanceof Error ? error.message : "write failed")}). No managed account was created; Pi keeps using its own credential chain.`, "error");
+				return false;
+			}
+
+			let adopted = false;
+			let metadataError: string | undefined;
+			try {
+				const { result } = await stack0.repository.update((draft) => {
+					if (draft.accounts.length > 0) return false; // another process adopted first
+					draft.accounts.push({
+						id: accountId,
+						name: "default",
+						createdAt: now(),
+						origin: "auth-json",
+						secretState: "present",
+					});
+					draft.activeAccountId = accountId;
+					return true;
+				});
+				adopted = result === true;
+			} catch (error) {
+				metadataError = sanitizeForNotification(error instanceof Error ? error.message : "write failed");
+				adopted = false;
+			}
+
+			if (!adopted) {
+				// Metadata did not take (concurrent adoption or failure): roll back
+				// the Keychain write so no orphan secret is left behind, exactly
+				// once, and report the true outcome of that rollback (it can fail).
+				let rolledBack = false;
+				try {
+					await stack0.backend.delete(accountId);
+					rolledBack = true;
+				} catch {
+					// The orphan remains; reported below instead of claiming a rollback.
+				}
+				if (metadataError !== undefined) {
+					const rollbackText = rolledBack
+						? "The managed copy was removed from the Keychain."
+						: "The managed copy could not be removed from the Keychain; delete it manually in Keychain Access.";
+					ctx.ui.notify(`OpenCode: failed to persist pool metadata (${metadataError}). ${rollbackText} No managed account was created; Pi keeps using its own credential chain.`, "error");
+				}
+				return false;
+			}
+
+			const applyResult = await applyRuntimeCredential(ctx.modelRegistry, RUNTIME_PROVIDER, credential.secret);
+			if (applyResult.status === "applied") {
+				const refreshed = await stack0.repository.read();
+				appliedRuntime.set(ctx.modelRegistry, {
+					accountId,
+					revision: refreshed.revision,
+				});
+			}
+			ctx.ui.notify(`OpenCode: imported persistent OpenCode Go credential as \`default\`${applyResult.status !== "applied" ? ` (${applyResult.message})` : ""}.`, applyResult.status === "applied" ? "info" : "warning");
+			return true;
+		}
+
+		async function refreshPoolAfterStartup(): Promise<void> {
+			const stack0 = getStack();
+			const metadata = await stack0.repository.read();
+			lastPoolAccounts = metadata.accounts;
+			if (metadata.accounts.length > 0 && metadata.activeAccountId === undefined) {
+				await stack0.repository.update((draft) => {
+					draft.activeAccountId = draft.accounts[0].id;
+				});
+			}
+		}
+
+		async function refreshMetadataPools(): Promise<void> {
+			lastPoolAccounts = (await getStack().repository.read()).accounts;
+		}
+
+		async function blockAccount(accountId: AccountId, blockedUntil: number, authoritative: boolean): Promise<void> {
+			await getStack().repository.update((draft) => {
+				if (!draft.accounts.some((account) => account.id === accountId)) return;
+				const existing = draft.quotaBlockedUntil[accountId];
+				draft.quotaBlockedUntil[accountId] = authoritative
+					? blockedUntil
+					: Math.max(typeof existing === "number" ? existing : 0, blockedUntil);
 			});
-			return imported === true;
+		}
+
+		async function getActiveUsageTarget(): Promise<UsageLookupTarget | undefined> {
+			const stack0 = getStack();
+			if (!stack0.backend) return undefined;
+			const metadata = await stack0.repository.read();
+			const account = metadata.accounts.find((entry) => entry.id === metadata.activeAccountId) ?? metadata.accounts[0];
+			if (!account) return undefined;
+			const readResult = await readActiveSecret(stack0, account);
+			if (readResult.status !== "ok") return undefined;
+			return { accountId: account.id, keyName: account.name, bearerToken: readResult.secret };
+		}
+
+		async function useAccountNumber(ctx: Pick<ExtensionContext, "modelRegistry" | "ui">, index: number, force: boolean): Promise<void> {
+			const stack0 = getStack();
+			const metadata = await stack0.repository.read();
+			if (metadata.accounts.length === 0) {
+				ctx.ui.notify("No managed OpenCode Go accounts. Use /opencode status.", "warning");
+				return;
+			}
+			if (index < 1 || index > metadata.accounts.length) {
+				ctx.ui.notify(`Invalid account number. Use 1-${metadata.accounts.length}.`, "warning");
+				return;
+			}
+			const account = metadata.accounts[index - 1];
+			if (!force && isQuotaBlocked(metadata, account.id, now())) {
+				ctx.ui.notify(`OpenCode: ${account.name} is quota-blocked. Use "use ${index} --force" to override.`, "warning");
+				return;
+			}
+			invalidateAutomaticDecisions();
+			await stack0.repository.update((draft) => {
+				if (force) delete draft.quotaBlockedUntil[account.id];
+				draft.activeAccountId = account.id;
+			});
+			await refreshMetadataPools();
+			const applied = await applyManagedCredential(ctx);
+			if (applied.status === "applied") {
+				ctx.ui.notify(`OpenCode: active account \`${account.name}\`${force ? " (forced override)" : ""}.`, "warning");
+			} else {
+				ctx.ui.notify(`OpenCode: activated \`${account.name}\` but its secret could not be applied.`, "warning");
+			}
+		}
+
+		async function nextAccount(ctx: Pick<ExtensionContext, "modelRegistry" | "ui">, force: boolean): Promise<void> {
+			const stack0 = getStack();
+			const metadata = await stack0.repository.read();
+			if (metadata.accounts.length === 0) {
+				ctx.ui.notify("No managed OpenCode Go accounts.", "warning");
+				return;
+			}
+			if (metadata.accounts.length === 1) {
+				ctx.ui.notify("Only one managed account; there is no next account.", "info");
+				return;
+			}
+			invalidateAutomaticDecisions();
+			const currentIndex = Math.max(0, metadata.accounts.findIndex((account) => account.id === metadata.activeAccountId));
+			let next: AccountMeta | undefined;
+			for (let offset = 1; offset < metadata.accounts.length; offset++) {
+				const candidate = metadata.accounts[(currentIndex + offset) % metadata.accounts.length];
+				if (force || !isQuotaBlocked(metadata, candidate.id, now())) {
+					next = candidate;
+					break;
+				}
+			}
+			if (!next) {
+				ctx.ui.notify("No other eligible managed account is available.", "warning");
+				return;
+			}
+			await stack0.repository.update((draft) => {
+				if (force) delete draft.quotaBlockedUntil[next!.id];
+				draft.activeAccountId = next!.id;
+			});
+			await refreshMetadataPools();
+			const applied = await applyManagedCredential(ctx);
+			ctx.ui.notify(`OpenCode: switched to \`${next.name}\`${applied.status !== "applied" ? " (secret not applied)" : ""}.`, "info");
+		}
+
+		async function removeAccountNumber(ctx: Pick<ExtensionContext, "modelRegistry" | "ui">, index: number): Promise<void> {
+			const stack0 = getStack();
+			const metadata = await stack0.repository.read();
+			if (metadata.accounts.length === 0) {
+				ctx.ui.notify("No managed OpenCode Go accounts.", "warning");
+				return;
+			}
+			if (index < 1 || index > metadata.accounts.length) {
+				ctx.ui.notify(`Invalid account number. Use 1-${metadata.accounts.length}.`, "warning");
+				return;
+			}
+			const account = metadata.accounts[index - 1];
+			invalidateAutomaticDecisions();
+			// Metadata first, then secret: a failed secret deletion leaves an
+			// unreachable orphan (reported), never a selectable uncertain entry.
+			let removedFromPool = false;
+			try {
+				const { metadata: updated } = await stack0.repository.update((draft) => {
+					draft.accounts = draft.accounts.filter((entry) => entry.id !== account.id);
+					if (draft.activeAccountId === account.id) {
+						draft.activeAccountId = draft.accounts[0]?.id;
+					}
+				});
+				removedFromPool = !updated.accounts.some((entry) => entry.id === account.id);
+			} catch (error) {
+				ctx.ui.notify(`OpenCode: failed to remove \`${account.name}\` from the pool (${sanitizeForNotification(error instanceof Error ? error.message : "metadata write failed")}).`, "error");
+				return;
+			}
+			await refreshMetadataPools();
+			const remaining = (await getStack().repository.read()).accounts;
+			if (remaining.length === 0) {
+				const cleared = await clearRuntimeCredential(ctx.modelRegistry, RUNTIME_PROVIDER);
+				if (cleared.status === "applied") {
+					appliedRuntime.delete(ctx.modelRegistry);
+				} else {
+					// Retain the WeakMap proof: the account is gone from the pool, but if the
+					// clear failed or is unsupported the runtime may still hold this
+					// extension's stale override. The next opencode-go request/reload
+					// empty-pool path retries the clear (exactly like an externally
+					// emptied pool) until it succeeds, when the proof is finally dropped.
+					ctx.ui.notify(`OpenCode: the managed credential could not be cleared from the runtime (${cleared.message}). It will be retried on the next request.`, "warning");
+				}
+			} else if (remaining.length > 0 && remaining[0].id !== account.id) {
+				await applyManagedCredential(ctx);
+			}
+			try {
+				await stack0.backend?.delete(account.id);
+			} catch (error) {
+				ctx.ui.notify(`OpenCode: removed \`${account.name}\` from the pool but could not delete its local secret (${sanitizeForNotification(error instanceof Error ? error.message : "secret delete failed")}). The stored secret is now unreachable.`, "warning");
+			}
+			ctx.ui.notify(`OpenCode: removed \`${account.name}\`${removedFromPool ? "" : " (pool unchanged)"}.`, "info");
 		}
 
 		pi.on("session_start", async (event, ctx) => {
-			lastAppliedRuntimeKeys.delete(ctx.modelRegistry);
+			// Deliberately NOT clearing `appliedRuntime` here: the WeakMap is the
+			// only proof this extension set a runtime override on this exact
+			// registry, and that knowledge must survive session_start/reload so a
+			// stale override is still cleared if another process empties the pool.
 			invalidateAutomaticDecisions();
-			requestRateLimitState = undefined;
+			requestState = undefined;
 			clearWatchdogTimeoutGuard();
-			if (!ensureConfig(ctx)) return;
-			// On reload: re-apply active key, skip auto-import
-			if (event.reason === "reload") {
-				const keyName = applySynchronizedActiveKey(ctx);
-				if (keyName) ctx.ui.notify(`OpenCode: Active key → ${keyName}`, "info");
+
+			if (!legacyGuidanceShown && detectLegacyPlaintextConfig().detected) {
+				legacyGuidanceShown = true;
+				ctx.ui.notify(`OpenCode: ${LEGACY_CONFIG_GUIDANCE}`, "error");
+				// Deliberately do not manage the pool while a legacy plaintext
+				// store exists; Pi's own credential chain keeps working.
 				return;
 			}
-			if (config.keys.length === 0) {
-				if (await autoImportFromAuth(ctx)) {
-					const keyName = applySynchronizedActiveKey(ctx);
-					if (keyName) ctx.ui.notify(`OpenCode: Imported key from auth.json → ${keyName}`, "info");
-				} else if (configError) {
-					ctx.ui.notify(`OpenCode: ${configError}.`, "error");
-					return;
-				} else {
-					ctx.ui.notify("OpenCode: No keys configured. Use /opencode add <name> <key>", "warning");
-					return;
-				}
+
+			const stack0 = getStack();
+			if (!stack0.backend) return; // Slice 2 brings Linux/WSL storage; nothing managed here.
+
+			const metadataBefore = await stack0.repository.read();
+			if (metadataBefore.accounts.length === 0) {
+				await adoptPersistentCredential(ctx);
 			}
-			const keyName = applySynchronizedActiveKey(ctx);
-			if (keyName) ctx.ui.notify(`OpenCode: Active key → ${keyName}`, "info");
+			await refreshMetadataPools();
+			const metadataAfter = await stack0.repository.read();
+			if (metadataAfter.accounts.length > 0) {
+				await applyManagedCredential(ctx);
+			}
+			await refreshPoolAfterStartup();
 		});
 
-		pi.on("before_provider_request", (_event, ctx) => {
+		pi.on("before_provider_request", async (_event, ctx) => {
 			if (!shouldWatchProvider(ctx.model?.provider)) {
 				invalidateAutomaticDecisions();
-				requestRateLimitState = undefined;
+				requestState = undefined;
 				stopWatchdog();
 				resetWatchdogAbortState();
 				clearWatchdogTimeoutGuard();
 				return;
 			}
-			beginProviderRequest(ctx);
-			startWatchdog(ctx);
+			invalidateAutomaticDecisions();
+			const applied = await applyManagedCredential(ctx);
+			let account = applied.account;
+			if (!account) {
+				const metadata = await getStack().repository.read();
+				account = metadata.accounts.find((entry) => entry.id === metadata.activeAccountId) ?? metadata.accounts[0];
+				lastPoolAccounts = metadata.accounts;
+			}
+			requestState = account
+				? { epoch: requestEpoch, accountId: account.id, keyName: account.name, responseHandled: false }
+				: undefined;
+			await startWatchdog(ctx);
 		});
 
 		pi.on("message_update", (event) => {
@@ -919,59 +1058,36 @@ export function createOpencodeGoRotationExtension(options: ExtensionOptions = {}
 				invalidateAutomaticDecisions();
 				return;
 			}
-			if (!refreshConfig()) return;
-			const requestState = getCurrentRequestRateLimitState();
-			if (!requestState) return;
+			const state = getCurrentRequestState();
+			if (!state) return;
+
 			if (rateLimitKind === "fixed-window-quota") {
 				const currentTime = now();
 				const authoritativeReset = parseFixedWindowQuotaReset(message.errorMessage ?? "", currentTime);
-				const blockedUntil = authoritativeReset ?? currentTime + getCooldownMs(config);
-				if (requestState.responseHandled) {
-					const persisted = mutateSharedConfig((freshConfig) => {
-						if (authoritativeReset === undefined) {
-							setQuotaBlock(freshConfig, requestState.decision.target.keyIndex, blockedUntil, currentTime);
-						} else {
-							freshConfig.quotaBlockedUntil[requestState.decision.target.keyIndex] = authoritativeReset;
-						}
-						return true;
-					});
-					if (persisted !== true && configError) ctx.ui.notify(`OpenCode: ${configError}.`, "error");
-					invalidateAutomaticDecisions();
-					return;
-				}
-				rotateForQuotaExhaustion(
-					ctx,
-					requestState.decision.target.keyIndex,
-					blockedUntil,
-					currentTime,
-					authoritativeReset !== undefined,
-				);
-				return;
-			}
-			if (requestState.responseHandled) {
+				const blockedUntil = authoritativeReset ?? currentTime + DEFAULT_QUOTA_BLOCK_FALLBACK_MS;
+				await blockAccount(state.accountId, blockedUntil, authoritativeReset !== undefined);
 				invalidateAutomaticDecisions();
-				return;
-			}
-
-			if (config.keys.length <= 1) {
-				invalidateAutomaticDecisions();
-				ctx.ui.notify("OpenCode: Rate limited — no other keys to rotate to.", "warning");
-				return;
-			}
-
-			const currentTime = now();
-			const newIndex = mutateSharedConfig((freshConfig) => rotateToNextKey(freshConfig, { now: currentTime }));
-			if (newIndex === undefined) {
-				if (configError) ctx.ui.notify(`OpenCode: ${configError}. Automatic rotation was skipped.`, "error");
-				else {
-					invalidateAutomaticDecisions();
-					ctx.ui.notify("OpenCode: Rate limited; all other keys are quota-blocked.", "warning");
+				const metadata = await getStack().repository.read();
+				const exhaustedName = metadata.accounts.find((account) => account.id === state.accountId)?.name ?? state.keyName;
+				if (metadata.accounts.length <= 1) {
+					const earliest = getEarliestQuotaReset(metadata, currentTime);
+					const reset = earliest === undefined ? "an unknown reset time" : formatResetIn(Math.ceil((earliest - currentTime) / 1000));
+					ctx.ui.notify(`OpenCode: ${exhaustedName} reached its plan quota; no other managed account is available. Earliest reset in ${reset}.`, "warning");
 				}
 				return;
 			}
+
+			if (state.responseHandled) {
+				invalidateAutomaticDecisions();
+				return;
+			}
+			const metadata = await getStack().repository.read();
 			invalidateAutomaticDecisions();
-			const keyName = applyActiveKey(config, ctx.modelRegistry, currentTime);
-			ctx.ui.notify(`OpenCode: Rate-limited → rotated to ${keyName ?? `key-${newIndex + 1}`}`, "info");
+			if (metadata.accounts.length <= 1) {
+				ctx.ui.notify("OpenCode: Rate limited — no other managed account is available.", "warning");
+			} else {
+				ctx.ui.notify("OpenCode: Rate limited; rotation to another managed account is not available in this build yet.", "warning");
+			}
 		});
 
 		pi.on("after_provider_response", async (event, ctx) => {
@@ -979,60 +1095,47 @@ export function createOpencodeGoRotationExtension(options: ExtensionOptions = {}
 			watchdog?.response(event.status);
 			if (event.status !== 429) return;
 			if (watchdogRequestTimedOut) return;
-			if (!refreshConfig()) return;
-			const decision = getCurrentRequestRateLimitState()?.decision;
-			if (!decision) return;
-			const usage = await fetchOpenCodeGoUsage(decision.target, fetchApi, options.timers);
-			if (!refreshConfig()) return;
-			if (!isCurrentUsageDecision(decision, config, usageDecisionEpoch)) return;
+
+			const state = getCurrentRequestState();
+			if (!state) return;
+
+			const target = await getActiveUsageTarget();
+			const usage = await fetchOpenCodeGoUsage(target, fetchApi, options.timers);
+			if (!isCurrentRequestState(state)) {
+				invalidateAutomaticDecisions();
+				return;
+			}
+
 			if (usage.ok && hasRateLimitedUsageWindow(usage)) {
-				const currentTime = now();
-				rotateForQuotaExhaustion(
-					ctx,
-					decision.target.keyIndex,
-					getRateLimitedUntil(usage.usage, currentTime, getCooldownMs(config)),
-					currentTime,
-				);
-				markResponseRateLimitHandled(decision);
+				await blockAccount(state.accountId, getRateLimitedUntil(usage.usage, now(), DEFAULT_QUOTA_BLOCK_FALLBACK_MS), false);
+				markResponseHandled(state);
 				ctx.ui.notify(formatUsageStatus(usage), "warning");
 				return;
 			}
-			if (config.keys.length <= 1) {
-				markResponseRateLimitHandled(decision);
-				return;
-			}
 
-			const currentTime = now();
-			const newIndex = mutateSharedConfig((freshConfig) => rotateToNextKey(freshConfig, { now: currentTime }));
-			if (newIndex === undefined) {
-				if (configError) ctx.ui.notify(`OpenCode: ${configError}. Automatic rotation was skipped.`, "error");
-				else {
-					invalidateAutomaticDecisions();
-					markResponseRateLimitHandled(decision);
-					ctx.ui.notify("OpenCode: HTTP 429; all other keys are quota-blocked.", "warning");
-				}
-				return;
+			const metadata = await getStack().repository.read();
+			markResponseHandled(state);
+			if (metadata.accounts.length <= 1) {
+				ctx.ui.notify("OpenCode: HTTP 429 — no other managed account is available.", "warning");
+			} else {
+				// Multi-account rotation lands with the Slice 4 coordinator.
 			}
-			invalidateAutomaticDecisions();
-			markResponseRateLimitHandled(decision);
-			const keyName = applyActiveKey(config, ctx.modelRegistry, currentTime);
-			ctx.ui.notify(`OpenCode: Proactive rate-limit detection (HTTP 429) → rotated to ${keyName ?? `key-${newIndex + 1}`}`, "info");
 		});
 
 		pi.registerCommand("opencode", {
-			description: "Manage OpenCode API key rotation",
+			description: "Manage OpenCode Go API key rotation",
 			handler: async (args, ctx) => {
-				if (!ensureConfig(ctx)) return;
-				const parts = args.trim().split(/\s+/);
+				const parts = args.trim().split(/\s+/).filter((part) => part.length > 0);
 				const subcommand = parts[0] || "status";
 				const indexArg = parseInt(parts[1] ?? "", 10);
+				const force = parts.includes("--force");
 
 				switch (subcommand) {
 					case "status":
 					case "list":
 					case "ls": {
-						const status = formatStatus(config, now());
-						ctx.ui.notify(status, "info");
+						const metadata = await getStack().repository.read();
+						ctx.ui.notify(formatPoolStatus(metadata, now()), "info");
 						break;
 					}
 
@@ -1044,168 +1147,87 @@ export function createOpencodeGoRotationExtension(options: ExtensionOptions = {}
 
 					case "usage":
 					case "quota": {
-						applySynchronizedActiveKey(ctx);
-						const usage = await fetchOpenCodeGoUsage(getActiveUsageTarget(config), fetchApi, options.timers);
+						const target = await getActiveUsageTarget();
+						const usage = await fetchOpenCodeGoUsage(target, fetchApi, options.timers);
 						ctx.ui.notify(formatUsageStatus(usage), usage.ok ? "info" : "warning");
 						break;
 					}
 
 					case "use": {
-						const targetIndex = indexArg - 1;
-						invalidateAutomaticDecisions();
-						const result = mutateSharedConfig((freshConfig) => {
-							if (isNaN(targetIndex) || targetIndex < 0 || targetIndex >= freshConfig.keys.length) {
-								return { error: `Invalid index. Use 1-${freshConfig.keys.length}.` };
-							}
-							freshConfig.activeKeyIndex = targetIndex;
-							delete freshConfig.cooldowns[targetIndex];
-							delete freshConfig.quotaBlockedUntil[targetIndex];
-							return { index: targetIndex };
-						});
-						if (!result) {
-							if (configError) ctx.ui.notify(`OpenCode: ${configError}.`, "error");
-							return;
-						}
-						if ("error" in result && typeof result.error === "string") {
-							ctx.ui.notify(result.error, "warning");
-							return;
-						}
-						const keyName = applyActiveKey(config, ctx.modelRegistry, now());
-						ctx.ui.notify(`Switched to ${keyName}`, "info");
+						await useAccountNumber(ctx, indexArg, force);
 						break;
 					}
 
 					case "next": {
-						invalidateAutomaticDecisions();
-						const result = mutateSharedConfig((freshConfig) => {
-							if (freshConfig.keys.length === 0) return { error: "No keys configured. Use /opencode add <name> <key>." };
-							freshConfig.activeKeyIndex = (freshConfig.activeKeyIndex + 1) % freshConfig.keys.length;
-							delete freshConfig.cooldowns[freshConfig.activeKeyIndex];
-							delete freshConfig.quotaBlockedUntil[freshConfig.activeKeyIndex];
-							return { index: freshConfig.activeKeyIndex };
-						});
-						if (!result) {
-							if (configError) ctx.ui.notify(`OpenCode: ${configError}.`, "error");
-							return;
-						}
-						if ("error" in result && typeof result.error === "string") {
-							ctx.ui.notify(result.error, "warning");
-							return;
-						}
-						const keyName = applyActiveKey(config, ctx.modelRegistry, now());
-						ctx.ui.notify(`Switched to ${keyName}`, "info");
+						await nextAccount(ctx, force);
 						break;
 					}
 
 					case "add": {
-						const name = parts[1];
-						const key = parts[2];
-						if (!name || !key) {
-							ctx.ui.notify("Usage: /opencode add <name> <key>", "warning");
-							return;
-						}
-						invalidateAutomaticDecisions();
-						const count = mutateSharedConfig((freshConfig) => {
-							freshConfig.keys.push({ name, key });
-							if (freshConfig.keys.length === 1) freshConfig.activeKeyIndex = 0;
-							return freshConfig.keys.length;
-						});
-						if (count === undefined) {
-							if (configError) ctx.ui.notify(`OpenCode: ${configError}.`, "error");
-							return;
-						}
-						if (count === 1) applyActiveKey(config, ctx.modelRegistry, now());
-						ctx.ui.notify(`Added "${name}" (${count} keys)`, "info");
+						ctx.ui.notify(ADD_REFUSAL, "warning");
+						break;
+					}
+
+					case "capture":
+					case "rename":
+					case "import":
+					case "export": {
+						ctx.ui.notify(`OpenCode: /opencode ${subcommand} arrives in a later slice; nothing changed.`, "warning");
 						break;
 					}
 
 					case "remove":
 					case "rm": {
-						const removeIndex = indexArg - 1;
-						invalidateAutomaticDecisions();
-						const result = mutateSharedConfig((freshConfig) => {
-							if (isNaN(removeIndex) || removeIndex < 0 || removeIndex >= freshConfig.keys.length) {
-								return { error: `Invalid index. Use 1-${freshConfig.keys.length}.` };
-							}
-							const removed = freshConfig.keys.splice(removeIndex, 1)[0];
-							freshConfig.cooldowns = reindexAfterRemoval(freshConfig.cooldowns, removeIndex);
-							freshConfig.quotaBlockedUntil = reindexAfterRemoval(freshConfig.quotaBlockedUntil, removeIndex);
-							if (freshConfig.activeKeyIndex >= freshConfig.keys.length) freshConfig.activeKeyIndex = 0;
-							else if (removeIndex < freshConfig.activeKeyIndex) freshConfig.activeKeyIndex--;
-							return { removedName: removed.name, count: freshConfig.keys.length };
-						});
-						if (!result) {
-							if (configError) ctx.ui.notify(`OpenCode: ${configError}.`, "error");
-							return;
-						}
-						if ("error" in result && typeof result.error === "string") {
-							ctx.ui.notify(result.error, "warning");
-							return;
-						}
-						if (config.keys.length > 0) applyActiveKey(config, ctx.modelRegistry, now());
-						else {
-							lastAppliedRuntimeKeys.delete(ctx.modelRegistry);
-							ignoreAsyncRefresh(getRuntimeKeyStore(ctx.modelRegistry).removeRuntimeApiKey(PROVIDER));
-						}
-						ctx.ui.notify(`Removed "${result.removedName}" (${result.count} left)`, "info");
+						await removeAccountNumber(ctx, indexArg);
 						break;
 					}
 
 					case "reset": {
 						invalidateAutomaticDecisions();
-						const result = mutateSharedConfig((freshConfig) => {
-							freshConfig.cooldowns = {};
-							freshConfig.quotaBlockedUntil = {};
-							return true;
-						});
-						if (result !== true) {
-							if (configError) ctx.ui.notify(`OpenCode: ${configError}.`, "error");
-							return;
+						try {
+							await getStack().repository.update((draft) => {
+								draft.quotaBlockedUntil = {};
+								draft.backoff = {};
+							});
+						} catch (error) {
+							ctx.ui.notify(`OpenCode: ${sanitizeForNotification(error instanceof Error ? error.message : "metadata write failed")}.`, "error");
+							break;
 						}
-						ctx.ui.notify("All cooldowns and quota blocks cleared", "info");
-						break;
-					}
-
-					case "cooldown": {
-						const minutes = parseInt(parts[1], 10);
-						if (isNaN(minutes) || minutes < 1) {
-							ctx.ui.notify(`Cooldown: ${config.cooldownMinutes || DEFAULT_COOLDOWN_MINUTES} min`, "info");
-							return;
-						}
-						const result = mutateSharedConfig((freshConfig) => {
-							freshConfig.cooldownMinutes = minutes;
-							return true;
-						});
-						if (result !== true) {
-							if (configError) ctx.ui.notify(`OpenCode: ${configError}.`, "error");
-							return;
-						}
-						ctx.ui.notify(`Cooldown set to ${minutes} min`, "info");
+						await refreshMetadataPools();
+						ctx.ui.notify("OpenCode: all quota blocks cleared.", "info");
 						break;
 					}
 
 					case "watchdog": {
 						const value = parts[1];
 						if (!value || value === "status") {
-							const events = formatWatchdogEvents(watchdogEvents, now());
-							ctx.ui.notify(`Watchdog: ${config.watchdogEnabled ? "on" : "off"} (${Math.ceil(getWatchdogIdleMs(config) / 1000)}s idle)\n${events}`, "info");
+							const metadata = await getStack().repository.read();
+							const cfg = metadata.watchdog;
+							const statusLine = cfg.enabled
+								? `Watchdog: on (${Math.ceil(cfg.initialResponseMs / 1000)}s initial)`
+								: "Watchdog: off";
+							ctx.ui.notify(`${statusLine}\n${formatWatchdogEvents(watchdogEvents, now())}`, "info");
+							return;
+						}
+						if (value === "stream") {
+							ctx.ui.notify("OpenCode: watchdog stream-idle tuning arrives in a later slice.", "warning");
 							return;
 						}
 						if (value === "on" || value === "off") {
 							const enabled = value === "on";
-							const result = mutateSharedConfig((freshConfig) => {
-								freshConfig.watchdogEnabled = enabled;
-								return true;
-							});
-							if (result !== true) {
-								if (configError) ctx.ui.notify(`OpenCode: ${configError}.`, "error");
+							try {
+								await getStack().repository.update((draft) => {
+									draft.watchdog.enabled = enabled;
+								});
+							} catch (error) {
+								ctx.ui.notify(`OpenCode: ${sanitizeForNotification(error instanceof Error ? error.message : "metadata write failed")}.`, "error");
 								return;
 							}
 							if (!enabled) {
 								stopWatchdog();
 								resetWatchdogAbortState();
 							}
-							ctx.ui.notify(enabled ? `Watchdog enabled (${Math.ceil(getWatchdogIdleMs(config) / 1000)}s idle)` : "Watchdog disabled", "info");
+							ctx.ui.notify(`OpenCode: watchdog ${enabled ? "enabled" : "disabled"}.`, "info");
 							return;
 						}
 						const seconds = parseInt(value, 10);
@@ -1213,31 +1235,33 @@ export function createOpencodeGoRotationExtension(options: ExtensionOptions = {}
 							ctx.ui.notify("Usage: /opencode watchdog [status|on|off|<seconds>]", "warning");
 							return;
 						}
-						const result = mutateSharedConfig((freshConfig) => {
-							freshConfig.watchdogEnabled = true;
-							freshConfig.watchdogIdleMs = seconds * 1000;
-							return true;
-						});
-						if (result !== true) {
-							if (configError) ctx.ui.notify(`OpenCode: ${configError}.`, "error");
+						try {
+							await getStack().repository.update((draft) => {
+								draft.watchdog.enabled = true;
+								draft.watchdog.initialResponseMs = seconds * 1000;
+							});
+						} catch (error) {
+							ctx.ui.notify(`OpenCode: ${sanitizeForNotification(error instanceof Error ? error.message : "metadata write failed")}.`, "error");
 							return;
 						}
-						ctx.ui.notify(`Watchdog enabled (${seconds}s idle)`, "info");
+						ctx.ui.notify(`OpenCode: watchdog enabled (${seconds}s initial).`, "info");
+						break;
+					}
+
+					case "cooldown": {
+						ctx.ui.notify("OpenCode: the legacy cooldown setting was replaced by metadata health state; use /opencode reset.", "warning");
 						break;
 					}
 
 					default:
-						ctx.ui.notify(
-							"Usage: /opencode [status|usage|quota|events|use <n>|next|add <name> <key>|rm <n>|reset|cooldown <min>|watchdog [status|on|off|<seconds>]]",
-							"info",
-						);
+						ctx.ui.notify(HELP_TEXT, "info");
 				}
 			},
 		});
 
 		function cleanupLifecycleState(): void {
 			invalidateAutomaticDecisions();
-			requestRateLimitState = undefined;
+			requestState = undefined;
 			stopWatchdog();
 			resetWatchdogAbortState();
 			clearWatchdogTimeoutGuard();
